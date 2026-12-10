@@ -50,6 +50,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 - gpui_platform_windows: Files can be dragged out of a window into other apps, as on macOS and Wayland. ([#316](https://github.com/zed-industries/gpui/pull/316))
 - gpui_scheduler: Add `dedicated()` to `BackgroundExecutor` and `LocalExecutor`, returning a `DedicatedBuilder` that names the thread dedicated work runs on: `executor.dedicated().name("worker").spawn(f)`. `Scheduler` implementations that create threads can override the new `Scheduler::spawn_dedicated_with` to honor the name. ([#352](https://github.com/zed-industries/gpui/pull/352))
+- gpui: Add `MouseCaptureLostEvent` and `PlatformInput::MouseCaptureLost` for native mouse capture revocation. ([#320](https://github.com/zed-industries/gpui/pull/320))
 
 ### Changed
 
@@ -87,3 +88,4 @@ renames **Unreleased** to the version and date, and starts a new empty
 - gpui_platform_windows: Windows opened maximized or fullscreen appear in that state straight away instead of at their restore size first, and their first frame is drawn at the final size. A window opened maximized with `focus: false` no longer takes focus. ([#350](https://github.com/zed-industries/gpui/pull/350))
 - gpui_platform_windows: Windows with a hidden title bar now have the same resize areas along the top edge and corners as windows with a system title bar. The top corners were too wide, and resizing from the sides didn't reach as far up. ([#350](https://github.com/zed-industries/gpui/pull/350))
 - gpui_platform_windows: When the display scale changes, maximized windows with a system title bar keep the right size instead of drawing past the bottom of the window, and windows whose size in pixels doesn't change still update to the new scale. ([#350](https://github.com/zed-industries/gpui/pull/350))
+- gpui_platform_windows: Cancel active drags, pending clicks, pressed state, and pointer capture when Windows revokes native mouse capture via `WM_CAPTURECHANGED`. ([#320](https://github.com/zed-industries/gpui/pull/320))
