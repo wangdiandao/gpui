@@ -580,15 +580,27 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_mouse_cancel_msg(&self) -> Option<isize> {
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(0);
-        };
-        func(PlatformInput::MouseCancel(MouseCancelEvent {
+    fn handle_mouse_cancel_msg(self: &Rc<Self>) -> Option<isize> {
+        let cancel = PlatformInput::MouseCancel(MouseCancelEvent {
             position: self.state.mouse_position.get(),
             modifiers: current_modifiers(),
-        }));
-        self.state.callbacks.input.set(Some(func));
+        });
+        if let Some(mut func) = self.state.callbacks.input.take() {
+            func(cancel);
+            self.state.callbacks.input.set(Some(func));
+        } else {
+            let this = self.clone();
+            self.executor
+                .spawn(async move {
+                    if let Some(mut func) = this.state.callbacks.input.take() {
+                        func(cancel);
+                        this.state.callbacks.input.set(Some(func));
+                    } else {
+                        log::error!("dropped MouseCancelEvent: input callback is in use");
+                    }
+                })
+                .detach();
+        }
         Some(0)
     }
 

@@ -404,7 +404,7 @@ pub(crate) struct WaylandClientState {
     scroll_event_received: bool,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
-    pending_mouse_cancel: Option<(WaylandWindowStatePtr, Point<Pixels>)>,
+    held_buttons: Vec<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
     loop_handle: LoopHandle<'static, ()>,
@@ -1127,7 +1127,7 @@ impl WaylandConnection {
             vertical_modifier: -1.0,
             horizontal_modifier: -1.0,
             button_pressed: None,
-            pending_mouse_cancel: None,
+            held_buttons: Vec::new(),
             mouse_focused_window: None,
             keyboard_focused_window: None,
             loop_handle: handle.clone(),
@@ -2431,7 +2431,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(position);
                 state.button_pressed = None;
-                state.pending_mouse_cancel = None;
 
                 if let Some(window) = get_window(&mut state, &surface.id()) {
                     state.mouse_focused_window = Some(window.clone());
@@ -2471,16 +2470,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         pressed_button: state.button_pressed,
                         modifiers: state.modifiers,
                     });
-                    if state.button_pressed.is_some() {
-                        state.pending_mouse_cancel = Some((focused_window.clone(), position));
-                    }
+                    let cancel = (!state.held_buttons.is_empty()).then(|| {
+                        PlatformInput::MouseCancel(MouseCancelEvent {
+                            position,
+                            modifiers: state.modifiers,
+                        })
+                    });
                     state.mouse_focused_window = None;
                     state.mouse_location = None;
                     state.button_pressed = None;
+                    state.held_buttons.clear();
                     state.cursor_hidden_window = None;
 
                     drop(state);
                     focused_window.handle_input(input);
+                    if let Some(cancel) = cancel {
+                        focused_window.handle_input(cancel);
+                    }
                     focused_window.set_hovered(false);
                 }
             }
@@ -2602,6 +2608,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         state.click.last_location = state.mouse_location.unwrap();
 
                         state.button_pressed = Some(button);
+                        if !state.held_buttons.contains(&button) {
+                            state.held_buttons.push(button);
+                        }
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseDown(MouseDownEvent {
@@ -2616,7 +2625,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         }
                     }
                     wl_pointer::ButtonState::Released => {
-                        state.button_pressed = None;
+                        state.held_buttons.retain(|held| *held != button);
+                        state.button_pressed = state.held_buttons.last().copied();
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseUp(MouseUpEvent {
@@ -2728,15 +2738,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Frame => {
-                if let Some((window, position)) = state.pending_mouse_cancel.take() {
-                    let input = PlatformInput::MouseCancel(MouseCancelEvent {
-                        position,
-                        modifiers: state.modifiers,
-                    });
-                    drop(state);
-                    window.handle_input(input);
-                    state = client.borrow_mut();
-                }
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
                     let continuous = state.continuous_scroll_delta.take();

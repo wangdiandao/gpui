@@ -10659,28 +10659,40 @@ mod tests {
             window.hovered.set(true);
             window.active.set(true);
             window.draw(cx).clear(cx);
-            let position = point(px(2.), px(2.));
+            let on_text = point(px(2.), px(2.));
             let down = MouseDownEvent {
-                position,
+                position: on_text,
                 ..Default::default()
             };
-            let up = MouseUpEvent {
-                position,
-                ..Default::default()
+            let up = |position| {
+                MouseUpEvent {
+                    position,
+                    ..Default::default()
+                }
+                .to_platform_input()
             };
+            let cancel = || MouseCancelEvent::default().to_platform_input();
 
-            // The text only listens for the release once it has drawn the press.
+            // Input can arrive faster than frames, so no draws in between.
+            window.dispatch_event(down.clone().to_platform_input(), cx);
+            window.dispatch_event(cancel(), cx);
+            window.dispatch_event(up(on_text), cx);
+            assert_eq!(clicks.get(), 0, "canceled before a frame");
+
             window.dispatch_event(down.clone().to_platform_input(), cx);
             window.draw(cx).clear(cx);
-            window.dispatch_event(MouseCancelEvent::default().to_platform_input(), cx);
-            window.draw(cx).clear(cx);
-            window.dispatch_event(up.clone().to_platform_input(), cx);
-            assert_eq!(clicks.get(), 0);
+            window.dispatch_event(cancel(), cx);
+            window.dispatch_event(up(on_text), cx);
+            assert_eq!(clicks.get(), 0, "canceled after a frame");
+
+            window.dispatch_event(down.clone().to_platform_input(), cx);
+            window.dispatch_event(up(point(px(500.), px(500.))), cx);
+            window.dispatch_event(up(on_text), cx);
+            assert_eq!(clicks.get(), 0, "released off the text first");
 
             window.dispatch_event(down.to_platform_input(), cx);
-            window.draw(cx).clear(cx);
-            window.dispatch_event(up.to_platform_input(), cx);
-            assert_eq!(clicks.get(), 1);
+            window.dispatch_event(up(on_text), cx);
+            assert_eq!(clicks.get(), 1, "an ordinary click");
         })
         .unwrap();
     }
