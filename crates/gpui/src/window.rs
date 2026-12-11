@@ -14,8 +14,8 @@ use crate::{
     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
     GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
     KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseCaptureLostEvent,
-    MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseCancelEvent, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
     Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
     RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
@@ -4144,7 +4144,8 @@ impl Window {
     /// regardless of actual hit testing. This enables drag operations that continue
     /// even when the pointer moves outside the element's bounds.
     ///
-    /// The capture is automatically released on mouse up.
+    /// The capture is automatically released on mouse up and when the press is canceled
+    /// (see [`MouseCancelEvent`]).
     pub fn capture_pointer(&mut self, hitbox_id: HitboxId) {
         self.captured_hitbox = Some(hitbox_id);
     }
@@ -6676,6 +6677,10 @@ impl Window {
                 self.modifiers = mouse_exited.modifiers;
                 PlatformInput::MouseExited(mouse_exited)
             }
+            PlatformInput::MouseCancel(mouse_cancel) => {
+                self.modifiers = mouse_cancel.modifiers;
+                PlatformInput::MouseCancel(mouse_cancel)
+            }
             PlatformInput::ModifiersChanged(modifiers_changed) => {
                 self.modifiers = modifiers_changed.modifiers;
                 self.capslock = modifiers_changed.capslock;
@@ -6763,9 +6768,7 @@ impl Window {
                 self.mouse_position = back.start_position;
                 PlatformInput::BackGesture(back)
             }
-            PlatformInput::KeyDown(_)
-            | PlatformInput::KeyUp(_)
-            | PlatformInput::MouseCaptureLost(_) => event,
+            PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
         };
 
         if let Some(any_mouse_event) = event.mouse_event() {
@@ -7026,8 +7029,8 @@ impl Window {
             }
         }
 
-        // A cancelled gesture also releases GPUI's pointer capture.
-        if event.is::<MouseCaptureLostEvent>() {
+        // A canceled press ends like a mouse up, but without dropping the drag.
+        if event.is::<MouseCancelEvent>() {
             cx.stop_active_drag(self);
             if self.captured_hitbox.take().is_some() {
                 self.refresh();
@@ -8956,13 +8959,13 @@ mod tests {
         ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase, DragMoveEvent,
         Empty, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent,
         FocusHandle, FontId, GlyphId, InputEvent as _, InteractiveElement as _, IntoElement,
-        KeyDownEvent, Keystroke, LongPressEvent, MouseButton, MouseCaptureLostEvent,
-        MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _,
-        PlatformInput, Point, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
-        RequestFrameOptions, ScaledPixels, SharedString, StatefulInteractiveElement as _, Styled,
-        TestAppContext, ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline,
-        UnderlineStyle, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla,
-        point, prelude::FluentBuilder as _, px, size,
+        KeyDownEvent, Keystroke, LongPressEvent, MouseButton, MouseCancelEvent, MouseDownEvent,
+        MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _, PlatformInput,
+        Point, Render, RenderGlyphParams, RenderImage, RenderSvgParams, RequestFrameOptions,
+        ScaledPixels, SharedString, StatefulInteractiveElement as _, Styled, TestAppContext,
+        ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle,
+        Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
+        prelude::FluentBuilder as _, px, size,
     };
 
     #[gpui::test]
@@ -10523,7 +10526,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn mouse_capture_loss_cancels_click_and_drag(cx: &mut TestAppContext) {
+    fn mouse_cancel_cancels_click_and_drag(cx: &mut TestAppContext) {
         struct Target(Rc<Cell<usize>>);
         impl Render for Target {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -10553,7 +10556,7 @@ mod tests {
             };
 
             window.dispatch_event(down.clone().to_platform_input(), cx);
-            window.dispatch_event(MouseCaptureLostEvent.to_platform_input(), cx);
+            window.dispatch_event(MouseCancelEvent::default().to_platform_input(), cx);
             window.dispatch_event(up.clone().to_platform_input(), cx);
             assert_eq!(clicks.get(), 0);
 
@@ -10570,11 +10573,112 @@ mod tests {
             assert!(cx.has_active_drag());
             let hitbox = window.rendered_frame.hitboxes[0].id;
             window.capture_pointer(hitbox);
-            window.dispatch_event(MouseCaptureLostEvent.to_platform_input(), cx);
+            window.dispatch_event(MouseCancelEvent::default().to_platform_input(), cx);
             assert!(!cx.has_active_drag());
             assert!(window.captured_hitbox().is_none());
 
             window.dispatch_event(down.to_platform_input(), cx);
+            window.dispatch_event(up.to_platform_input(), cx);
+            assert_eq!(clicks.get(), 1);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn mouse_cancel_reaches_listeners_whether_or_not_hovered(cx: &mut TestAppContext) {
+        struct Target {
+            cancels: Rc<Cell<usize>>,
+            ups: Rc<Cell<usize>>,
+        }
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let cancels = self.cancels.clone();
+                let ups = self.ups.clone();
+                div()
+                    .id("cancel-target")
+                    .w(px(10.))
+                    .h(px(10.))
+                    .on_mouse_cancel(move |_, _, _| cancels.set(cancels.get() + 1))
+                    .on_mouse_up(MouseButton::Left, move |_, _, _| ups.set(ups.get() + 1))
+            }
+        }
+
+        let cancels = Rc::new(Cell::new(0));
+        let ups = Rc::new(Cell::new(0));
+        let handle = cx.add_window(|_, _| Target {
+            cancels: cancels.clone(),
+            ups: ups.clone(),
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.hovered.set(true);
+            window.active.set(true);
+            window.draw(cx).clear(cx);
+
+            // Pressed on the element, then moved off it before the cancel.
+            let on_target = point(px(5.), px(5.));
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: on_target,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(100.), px(100.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(MouseCancelEvent::default().to_platform_input(), cx);
+            assert_eq!(cancels.get(), 1);
+            assert_eq!(ups.get(), 0);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn mouse_cancel_cancels_interactive_text_click(cx: &mut TestAppContext) {
+        struct Target(Rc<Cell<usize>>);
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div().size_full().child(
+                    crate::InteractiveText::new("text", crate::StyledText::new("clickable"))
+                        .on_click(vec![0..9], move |_, _, _| clicks.set(clicks.get() + 1)),
+                )
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let handle = cx.add_window(|_, _| Target(clicks.clone()));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.hovered.set(true);
+            window.active.set(true);
+            window.draw(cx).clear(cx);
+            let position = point(px(2.), px(2.));
+            let down = MouseDownEvent {
+                position,
+                ..Default::default()
+            };
+            let up = MouseUpEvent {
+                position,
+                ..Default::default()
+            };
+
+            // The text only listens for the release once it has drawn the press.
+            window.dispatch_event(down.clone().to_platform_input(), cx);
+            window.draw(cx).clear(cx);
+            window.dispatch_event(MouseCancelEvent::default().to_platform_input(), cx);
+            window.draw(cx).clear(cx);
+            window.dispatch_event(up.clone().to_platform_input(), cx);
+            assert_eq!(clicks.get(), 0);
+
+            window.dispatch_event(down.to_platform_input(), cx);
+            window.draw(cx).clear(cx);
             window.dispatch_event(up.to_platform_input(), cx);
             assert_eq!(clicks.get(), 1);
         })

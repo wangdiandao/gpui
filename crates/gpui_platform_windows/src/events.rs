@@ -30,6 +30,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_GPUI_FORCE_UPDATE_WIN
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_START_EXTERNAL_DRAG: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
+pub(crate) const WM_GPUI_MOUSE_CANCEL: u32 = WM_GPUI_START_EXTERNAL_DRAG + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -112,7 +113,7 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_CAPTURECHANGED => self.handle_mouse_capture_lost_msg(),
+            WM_CAPTURECHANGED => self.handle_capture_changed_msg(handle),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
@@ -164,7 +165,8 @@ impl WindowsWindowInner {
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
             WM_GPUI_CURSOR_STYLE_CHANGED
             | WM_GPUI_FORCE_UPDATE_WINDOW
-            | WM_GPUI_START_EXTERNAL_DRAG => self.handle_gpui_events(handle, msg, wparam, lparam),
+            | WM_GPUI_START_EXTERNAL_DRAG
+            | WM_GPUI_MOUSE_CANCEL => self.handle_gpui_events(handle, msg, wparam, lparam),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
@@ -354,7 +356,6 @@ impl WindowsWindowInner {
     }
 
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
-        self.dispatch_pending_mouse_capture_loss();
         self.start_tracking_mouse(handle, TME_LEAVE);
         self.restore_cursor_after_hide();
 
@@ -506,7 +507,6 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
-        self.dispatch_pending_mouse_capture_loss();
         unsafe { SetCapture(handle) };
 
         let Some(mut func) = self.state.callbacks.input.take() else {
@@ -537,12 +537,9 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
-        self.dispatch_pending_mouse_capture_loss();
-        // SAFETY: `GetCapture` has no preconditions on the UI thread.
         if unsafe { GetCapture() } == handle {
-            // ReleaseCapture also sends WM_CAPTURECHANGED on a normal mouse-up.
+            // ReleaseCapture sends WM_CAPTURECHANGED, which shouldn't generate an event.
             self.state.releasing_mouse_capture.set(true);
-            // SAFETY: This window currently holds mouse capture.
             unsafe { ReleaseCapture().log_err() };
             self.state.releasing_mouse_capture.set(false);
         }
@@ -567,32 +564,32 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_capture_lost_msg(self: &Rc<Self>) -> Option<isize> {
-        if !self.state.releasing_mouse_capture.get()
-            && !self.state.mouse_capture_loss_pending.replace(true)
-        {
-            // Win32 can deliver the notification during a GPUI update.
-            let window = Rc::downgrade(self);
-            self.executor
-                .spawn(async move {
-                    if let Some(window) = window.upgrade() {
-                        window.dispatch_pending_mouse_capture_loss();
-                    }
-                })
-                .detach();
+    fn handle_capture_changed_msg(&self, handle: HWND) -> Option<isize> {
+        if self.state.releasing_mouse_capture.get() {
+            return Some(0);
         }
+        unsafe {
+            PostMessageW(
+                Some(handle),
+                WM_GPUI_MOUSE_CANCEL,
+                WPARAM(self.validation_number),
+                LPARAM(0),
+            )
+        }
+        .log_err();
         Some(0)
     }
 
-    // Process the loss before a queued mouse event can start or finish a gesture.
-    fn dispatch_pending_mouse_capture_loss(&self) {
-        if self.state.mouse_capture_loss_pending.get()
-            && let Some(mut callback) = self.state.callbacks.input.take()
-        {
-            self.state.mouse_capture_loss_pending.set(false);
-            callback(MouseCaptureLostEvent.to_platform_input());
-            self.state.callbacks.input.set(Some(callback));
-        }
+    fn handle_mouse_cancel_msg(&self) -> Option<isize> {
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return Some(0);
+        };
+        func(PlatformInput::MouseCancel(MouseCancelEvent {
+            position: self.state.mouse_position.get(),
+            modifiers: current_modifiers(),
+        }));
+        self.state.callbacks.input.set(Some(func));
+        Some(0)
     }
 
     fn handle_xbutton_msg(
@@ -1472,6 +1469,7 @@ impl WindowsWindowInner {
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             WM_GPUI_START_EXTERNAL_DRAG => self.handle_start_external_drag(handle),
+            WM_GPUI_MOUSE_CANCEL => self.handle_mouse_cancel_msg(),
             _ => unreachable!(),
         }
     }
